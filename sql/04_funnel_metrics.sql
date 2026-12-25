@@ -295,3 +295,206 @@ SELECT
     ROUND(100.0 * users / FIRST_VALUE(users) OVER (ORDER BY stage_no), 1) AS pct_of_registered
 FROM stages
 ORDER BY stage_no;
+
+
+-- ============================================================
+-- EXTRA FUNNEL METRICS (Steps 11 to 15)
+-- Step 10 above is the only query that runs. Steps 11 to 15 are
+-- switched off with --. To run one, select its lines and press
+-- Ctrl + / in pgAdmin to remove the --, then run it.
+-- ============================================================
+
+
+-- ------------------------------------------------------------
+-- STEP 11: Which KYC statuses and rejection reasons exist?
+-- rows_count  = rows in kyc_events
+-- users_count = different users (a user can have 2 rows)
+-- RESULT (kyc_status, rejection_reason, rows_count, users_count):
+--   APPROVED -                        10,173 | 10,173
+--   PENDING  -                         2,368 |  2,368
+--   REJECTED Blurry document           1,254 |  1,210
+--   REJECTED Name mismatch               945 |    922
+--   REJECTED Selfie mismatch             768 |    757
+--   REJECTED Invalid document number     516 |    516
+--   REJECTED Expired document            505 |    505
+--   REJECTED Address proof missing       263 |    259
+-- CONCLUSION: rows add up to 16,792 (matches kyc_events). There are
+-- 4,251 rejected rows. Blurry document is the biggest reason (about
+-- 30% of rejected rows). For 4 reasons rows are higher than users:
+-- 82 users were rejected twice for the same reason.
+-- This check is already done, so it is switched off with --
+-- ------------------------------------------------------------
+-- SELECT
+--     kyc_status,
+--     rejection_reason,
+--     COUNT(*)                AS rows_count,
+--     COUNT(DISTINCT user_id) AS users_count
+-- FROM wallet.kyc_events
+-- GROUP BY kyc_status, rejection_reason
+-- ORDER BY kyc_status, rows_count DESC;
+
+
+-- ------------------------------------------------------------
+-- STEP 12: For users whose FIRST KYC attempt was REJECTED: how many
+-- per rejection reason, and how many were APPROVED on a later attempt?
+-- RESULT (rejection_reason, rejected_users, later_approved, pct_recovered):
+--   Blurry document           1,148 | 292 | 25.4
+--   Name mismatch               878 | 210 | 23.9
+--   Selfie mismatch             693 | 156 | 22.5
+--   Invalid document number     477 |   0 |  0.0
+--   Expired document            461 |   0 |  0.0
+--   Address proof missing       238 |  43 | 18.1
+-- CONCLUSION: 3,895 users were rejected on their first attempt and
+-- 701 of them (18.0%) were approved later. Users rejected for an
+-- invalid or expired document were never approved (0% recovery),
+-- 938 users in total. This supports a recommendation to check the
+-- document type and expiry date before the user submits it.
+-- This check is already done, so it is switched off with --
+-- ------------------------------------------------------------
+-- WITH ranked AS (
+--     SELECT
+--         user_id,
+--         kyc_status,
+--         rejection_reason,
+--         ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY kyc_started_at) AS attempt_no
+--     FROM wallet.kyc_events
+-- ),
+-- first_rejected AS (
+--     SELECT user_id, rejection_reason
+--     FROM ranked
+--     WHERE attempt_no = 1 AND kyc_status = 'REJECTED'
+-- ),
+-- approved AS (
+--     SELECT DISTINCT user_id
+--     FROM wallet.kyc_events
+--     WHERE kyc_status = 'APPROVED'
+-- )
+-- SELECT
+--     f.rejection_reason,
+--     COUNT(*)         AS rejected_users,
+--     COUNT(a.user_id) AS later_approved,
+--     ROUND(100.0 * COUNT(a.user_id) / COUNT(*), 1) AS pct_recovered
+-- FROM first_rejected AS f
+-- LEFT JOIN approved AS a ON a.user_id = f.user_id
+-- GROUP BY f.rejection_reason
+-- ORDER BY rejected_users DESC;
+
+
+-- ------------------------------------------------------------
+-- STEP 13: Days from sign-up to the FIRST KYC attempt.
+-- days = date of first KYC attempt minus sign-up date.
+-- negative_days should be 0 (an attempt cannot come before sign-up).
+-- RESULT (users, min_days, median_days, avg_days, max_days, negative_days):
+--   15,735 | 0 | 0.0 | 1.2 | 72 | 0
+-- CONCLUSION: the typical user starts KYC on the same day as
+-- sign-up (median 0). A few late starters (up to 72 days) pull the
+-- average above the median, so the median is the fairer number.
+-- No negative days.
+-- This check is already done, so it is switched off with --
+-- ------------------------------------------------------------
+-- WITH first_attempt AS (
+--     SELECT user_id, MIN(kyc_started_at) AS first_started_at
+--     FROM wallet.kyc_events
+--     GROUP BY user_id
+-- ),
+-- gaps AS (
+--     SELECT
+--         f.user_id,
+--         (f.first_started_at::date - u.signup_date::date) AS days
+--     FROM first_attempt AS f
+--     JOIN wallet.users AS u ON u.user_id = f.user_id
+-- )
+-- SELECT
+--     COUNT(*)                                                  AS users,
+--     MIN(days)                                                 AS min_days,
+--     ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY days))::numeric, 1) AS median_days,
+--     ROUND(AVG(days), 1)                                       AS avg_days,
+--     MAX(days)                                                 AS max_days,
+--     COUNT(*) FILTER (WHERE days < 0)                          AS negative_days
+-- FROM gaps;
+
+
+-- ------------------------------------------------------------
+-- STEP 14: Days from the FIRST KYC attempt to KYC approval.
+-- Only APPROVED rows are used. The 86 rows flagged has_date_issue = 1
+-- (completed date before started date) are left out on purpose.
+-- Users who retried after a rejection include the retry time.
+-- RESULT (users, min_days, median_days, avg_days, max_days, negative_days):
+--   10,122 | 0 | 1.0 | 1.5 | 134 | 0
+-- CONCLUSION: a typical approval takes about 1 day (median 1.0).
+-- 10,122 is 51 fewer than the 10,173 approved users: those 51
+-- approved rows had the date problem and are left out of this
+-- calculation only (they are still counted in the funnel).
+-- This check is already done, so it is switched off with --
+-- ------------------------------------------------------------
+-- WITH first_attempt AS (
+--     SELECT user_id, MIN(kyc_started_at) AS first_started_at
+--     FROM wallet.kyc_events
+--     GROUP BY user_id
+-- ),
+-- approved AS (
+--     SELECT user_id, kyc_completed_at
+--     FROM wallet.kyc_events
+--     WHERE kyc_status = 'APPROVED'
+--       AND has_date_issue = 0
+-- ),
+-- gaps AS (
+--     SELECT
+--         a.user_id,
+--         (a.kyc_completed_at::date - f.first_started_at::date) AS days
+--     FROM approved AS a
+--     JOIN first_attempt AS f ON f.user_id = a.user_id
+-- )
+-- SELECT
+--     COUNT(*)                                                  AS users,
+--     MIN(days)                                                 AS min_days,
+--     ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY days))::numeric, 1) AS median_days,
+--     ROUND(AVG(days), 1)                                       AS avg_days,
+--     MAX(days)                                                 AS max_days,
+--     COUNT(*) FILTER (WHERE days < 0)                          AS negative_days
+-- FROM gaps;
+
+
+-- ------------------------------------------------------------
+-- STEP 15: Days from KYC approval to the FIRST successful transaction.
+-- Approved users: same as Step 14 (has_date_issue = 1 rows left out).
+-- Transactions: only clean successful ones (status = SUCCESS and
+-- has_amount_issue = 0), same rule as the funnel in Step 10.
+-- negative_days = users whose first transaction is BEFORE approval.
+-- RESULT (users, min_days, median_days, avg_days, max_days, negative_days):
+--   7,705 | 0 | 2.0 | 3.7 | 223 | 0
+-- CONCLUSION: a typical user makes the first transaction about 2
+-- days after approval (median 2.0). Nobody transacted before being
+-- approved. 7,705 is 42 fewer than the 7,747 first-transaction users:
+-- those 42 users have an approval row with the date problem and are
+-- left out of this calculation only.
+-- This check is already done, so it is switched off with --
+-- ------------------------------------------------------------
+-- WITH approved AS (
+--     SELECT user_id, kyc_completed_at
+--     FROM wallet.kyc_events
+--     WHERE kyc_status = 'APPROVED'
+--       AND has_date_issue = 0
+-- ),
+-- first_txn AS (
+--     SELECT user_id, MIN(transaction_date) AS first_txn_at
+--     FROM wallet.transactions
+--     WHERE status = 'SUCCESS'
+--       AND has_amount_issue = 0
+--     GROUP BY user_id
+-- ),
+-- gaps AS (
+--     SELECT
+--         a.user_id,
+--         (t.first_txn_at::date - a.kyc_completed_at::date) AS days
+--     FROM approved AS a
+--     JOIN first_txn AS t ON t.user_id = a.user_id
+-- )
+-- SELECT
+--     COUNT(*)                                                  AS users,
+--     MIN(days)                                                 AS min_days,
+--     ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY days))::numeric, 1) AS median_days,
+--     ROUND(AVG(days), 1)                                       AS avg_days,
+--     MAX(days)                                                 AS max_days,
+--     COUNT(*) FILTER (WHERE days < 0)                          AS negative_days
+-- FROM gaps;
